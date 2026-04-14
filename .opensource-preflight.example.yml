@@ -1,15 +1,21 @@
 # .opensource-preflight.yml — 项目级配置示例
+# Project-level configuration example
 mode: standard          # quick / standard / strict
+scope: full             # full / diff / staged
+output: terminal        # terminal / json / markdown / all
 exclude:
   - node_modules
   - vendor
   - dist
   - "*.min.js"
-internal_domains:       # 你公司的内网域名后缀
+internal_domains:       # 你公司的内网域名后缀 / Your company's internal domain suffixes
   - mycompany.internal
   - mc.local
-allowed_emails:         # 允许出现在 package.json author 等位置的邮箱
+allowed_emails:         # 允许出现在 package.json author 等位置的邮箱 / Emails allowed in package.json author etc.
   - oss-team@mycompany.com
-skip_layers:            # 跳过的扫描层
+allowed_paths:          # 允许出现的本机路径前缀（不会被标记） / Local path prefixes to allow (won't be flagged)
+  # - /opt/project-build/
+skip_layers:            # 跳过的扫描层 / Layers to skip
   # - history
-scan_tests: false       # 是否扫描测试目录
+scan_tests: false       # 是否扫描测试目录 / Whether to scan test directories
+baseline: .opensource-preflight-baseline.json  # 基线文件路径 / Baseline file path

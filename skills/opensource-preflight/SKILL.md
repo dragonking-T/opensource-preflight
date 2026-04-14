@@ -16,6 +16,22 @@ description: 开源发布前综合扫描——一次调用检测密钥泄露、�
 | mode | quick / standard / strict | standard | 扫描深度 |
 | path | 目录路径 | 当前工作目录 | 扫描目标 |
 | exclude | glob 列表 | node_modules, vendor, *.min.js | 排除路径 |
+| scope | full / diff / staged | full | 扫描范围（见下方说明） |
+| output | terminal / json / markdown / all | terminal | 输出格式 |
+| baseline | 文件路径 | .opensource-preflight-baseline.json | 基线文件（已确认的发现不再报告） |
+
+### scope 参数说明
+
+| 值 | 扫描范围 | 典型场景 |
+|----|---------|---------|
+| `full` | 全仓库所有文件 | 首次开源前全量扫描 |
+| `diff` | 仅 `git diff --name-only` 涉及的文件 | Ship/CI 阶段增量检查。支持附加 ref：`--scope diff HEAD~3` |
+| `staged` | 仅 `git diff --cached --name-only` 涉及的文件 | Pre-commit hook |
+
+当 scope 为 `diff` 或 `staged` 时：
+- 第 4 层（许可证）和第 5 层（规范文件）仍按全仓库检查（它们是仓库级属性）
+- 第 6 层（Git 历史）跳过（diff 模式下无意义）
+- 第 1-3 层仅扫描变更文件
 
 ## 执行流程
 
@@ -116,6 +132,7 @@ trufflehog filesystem . --json > /tmp/trufflehog-report.json
 | 国际电话 | `\+\d{7,15}` | HIGH |
 | 邮箱地址 | `[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}` | HIGH |
 | 公网 IPv4 | `\b(?!10\.\|127\.\|172\.(1[6-9]\|2\d\|3[01])\.\|192\.168\.)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b` | HIGH |
+| 本机绝对路径 | `/Users/[^/\s]+/`, `/home/[^/\s]+/`, `C:\\Users\\[^\\]+\\` | HIGH |
 | 中文地址 | 含"省""市""区""街""号"的连续中文文本 | MEDIUM |
 
 ### 上下文调整
@@ -125,6 +142,8 @@ trufflehog filesystem . --json > /tmp/trufflehog-report.json
 - 出现在 `package.json` 的 `author`/`contributors` 字段 → 标记为 LOW（预期行为）
 - 出现在日志语句（`console.log`、`logger.`、`log.`）→ 附加"运行时泄露风险"警告
 - 出现在 `// TODO` 或 `# FIXME` 注释中 → 保持原等级
+- 本机路径出现在 README、文档、配置文件中 → 升为 CRITICAL（公开可见）
+- 本机路径出现在 `.gitignore`、`Makefile`、`docker-compose.yml` 中 → 保持 HIGH
 
 ### 误报过滤
 
@@ -134,6 +153,9 @@ trufflehog filesystem . --json > /tmp/trufflehog-report.json
 - SSN 为全零：`000-00-0000`、`123-45-6789`
 - 身份证号在格式说明文本旁边（同行含"格式""示例""example"）
 - 银行卡号未通过 Luhn 校验算法
+- 本机路径为临时/构建路径：`/tmp/`、`/var/folders/`、`/private/tmp/`
+- 本机路径在 lockfile 中（`package-lock.json`、`yarn.lock`、`pnpm-lock.yaml`、`Cargo.lock`）
+- 本机路径为通用系统路径：`/usr/local/`、`/usr/bin/`、`/etc/`（无用户名）
 
 ### Luhn 校验逻辑
 
@@ -165,6 +187,23 @@ trufflehog filesystem . --json > /tmp/trufflehog-report.json
 | 硬编码主机名 | `(prod\|staging\|dev\|qa)-(db\|redis\|api\|web\|app\|cache)-\d+` | HIGH |
 | 内部邮件组 | `(team\|dev\|eng\|ops\|infra)-[a-z]+@` | MEDIUM |
 | VPN/内网路径 | `(vpn\|intranet\|internal)\.[a-zA-Z]` | HIGH |
+
+### Docker & CI/CD 配置扫描
+
+用 Grep 工具在 `Dockerfile*`、`docker-compose*.yml`、`.github/workflows/*.yml`、`.gitlab-ci.yml`、`Jenkinsfile` 中搜索：
+
+| 类别 | 正则模式 | 等级 |
+|------|----------|------|
+| Dockerfile 硬编码密钥 | `(ARG\|ENV)\s+(PASSWORD\|SECRET\|TOKEN\|API_KEY)\s*=\s*[^\$].+` | CRITICAL |
+| Dockerfile 硬编码凭证 | `(ARG\|ENV)\s+\w*(password\|secret\|token\|key)\w*\s*=\s*['"][^'"$]{4,}` | CRITICAL |
+| docker-compose 硬编码 | `(MYSQL_ROOT_PASSWORD\|POSTGRES_PASSWORD\|REDIS_PASSWORD):\s*[^\$].+` | HIGH |
+| CI 明文密钥 | 在 workflow/CI YAML 中的 `env:` 块含 `(SECRET\|TOKEN\|KEY\|PASSWORD):\s*[^\$\{].+` | CRITICAL |
+| CI 不安全操作 | `--password`、`-p <literal>` 出现在 `run:` 步骤中 | HIGH |
+
+**上下文调整：**
+- 使用 `${{ secrets.* }}`、`${VARIABLE}`、`$VARIABLE` 引用的 → 排除（正确做法）
+- 注释中的 → 降为 LOW
+- `ARG` 无默认值的 → 排除（构建时注入）
 
 ### 配置增强
 
@@ -296,7 +335,16 @@ cargo-license --json > /tmp/licenses.json 2>/dev/null
   - 贡献方式（含 "contributing"、"贡献"）
 - 缺少 3 个以上关键段落 → MEDIUM；缺少 1-2 个 → LOW
 
-#### 5.3 .gitignore 覆盖度
+#### 5.3 .env.example 验证
+
+如果 `.gitignore` 包含 `.env`（正确做法），进一步检查：
+- `.env.example` 或 `.env.sample` 是否存在
+- 如果不存在 → MEDIUM（"开源项目建议提供 .env.example 帮助用户了解需要配置哪些环境变量"）
+- 如果存在，检查其中是否包含真实值（复用第 1 层密钥模式扫描 .env.example 本身）
+- .env.example 中含真实密钥 → CRITICAL（常见错误：从 .env 复制后忘记替换值）
+- .env.example 中所有值均为占位符（`changeme`、`your-xxx-here`、`<xxx>`、空值）→ 正常
+
+#### 5.4 .gitignore 覆盖度
 
 检测项目语言（通过文件扩展名），验证 .gitignore 是否覆盖：
 
@@ -310,7 +358,7 @@ cargo-license --json > /tmp/licenses.json 2>/dev/null
 
 缺少条目 → LOW（建议添加）
 
-#### 5.4 包元数据检查
+#### 5.5 包元数据检查
 
 读取 manifest 文件，检查是否缺少：
 - `description` → LOW
@@ -545,6 +593,128 @@ git branch -m main
 > "发现 {N} 个可自动修复的问题。是否逐个确认修复？(Y/n)"
 
 如果用户同意，逐个展示修复内容并执行。每次修复后提交一个 commit。
+
+---
+
+## 基线与抑制机制
+
+### 概述
+
+安全扫描工具的标准能力：对已审查并确认为误报或可接受的发现，标记为 "accepted"，后续扫描不再报告。
+
+### 基线文件格式
+
+文件路径：`.opensource-preflight-baseline.json`（可通过 `--baseline` 参数自定义）
+
+```json
+{
+  "version": 1,
+  "created": "2026-04-13T10:00:00Z",
+  "updated": "2026-04-13T12:00:00Z",
+  "accepted": [
+    {
+      "fingerprint": "sha256:layer:file:line_content_hash",
+      "layer": 2,
+      "category": "PII",
+      "file": "package.json",
+      "summary": "作者邮箱",
+      "reason": "开源项目维护者公开邮箱，预期行为",
+      "accepted_by": "user",
+      "accepted_at": "2026-04-13T10:00:00Z"
+    }
+  ]
+}
+```
+
+### 指纹生成
+
+每个发现的指纹 = `sha256(layer + ":" + file + ":" + normalize(matching_content))`。
+指纹基于内容而非行号，因此文件内容不变但行号移动后仍能匹配。
+
+### 交互流程
+
+扫描完成后，如果存在 HIGH/MEDIUM 级别但非 CRITICAL 的发现，询问：
+> "发现 {N} 个非关键问题。是否逐个审查并标记为 accepted？(Y/n)"
+
+对每个发现，用户可选择：
+- **Accept** — 添加到基线，下次不再报告（需填写 reason）
+- **Skip** — 暂不处理，下次仍会报告
+- **Fix** — 立即修复
+
+CRITICAL 级别的发现**不可**添加到基线。必须修复。
+
+### 基线过期
+
+基线条目中记录了原始文件路径。如果文件已被删除或内容大幅变更（指纹不再匹配），
+该条目自动失效并在下次扫描时清理。
+
+---
+
+## JSON 输出格式
+
+当 `--output json` 或 `--output all` 时，生成 `opensource-preflight-report.json`：
+
+```json
+{
+  "version": 1,
+  "timestamp": "2026-04-13T10:00:00Z",
+  "mode": "standard",
+  "scope": "full",
+  "path": "/path/to/repo",
+  "verdict": "needs_review",
+  "summary": {
+    "critical": 0,
+    "high": 3,
+    "medium": 5,
+    "low": 2,
+    "accepted": 1
+  },
+  "findings": [
+    {
+      "id": "f-001",
+      "fingerprint": "sha256:...",
+      "layer": 2,
+      "severity": "HIGH",
+      "category": "PII",
+      "file": "src/config.ts",
+      "line": 14,
+      "summary": "本机绝对路径",
+      "detail": "/Users/****/Documents/project",
+      "fix": "替换为相对路径或环境变量",
+      "context": "const BASE = \"/Users/****/Documents/project\""
+    }
+  ],
+  "layers": {
+    "1": {"status": "pass", "findings_count": 0},
+    "2": {"status": "fail", "findings_count": 3},
+    "3": {"status": "warn", "findings_count": 2},
+    "4": {"status": "pass", "findings_count": 0},
+    "5": {"status": "warn", "findings_count": 2},
+    "6": {"status": "skip", "findings_count": 0, "reason": "scope=diff"}
+  }
+}
+```
+
+### verdict 值
+
+| 值 | 含义 | 条件 |
+|----|------|------|
+| `not_ready` | 不可发布 | 存在任何 CRITICAL |
+| `needs_review` | 需人工审查 | 无 CRITICAL，有 HIGH |
+| `ready_with_suggestions` | 可发布（附建议） | 仅 MEDIUM/LOW |
+| `ready` | 完全就绪 | 零发现 |
+
+### 与外部工具集成
+
+JSON 输出使其可被 CI/CD pipeline、其他 skill、IDE 插件等程序化消费：
+
+```bash
+# CI 中使用示例（概念性）
+# 检查 verdict
+jq -r '.verdict' opensource-preflight-report.json
+# 提取所有 CRITICAL 发现
+jq '.findings[] | select(.severity == "CRITICAL")' opensource-preflight-report.json
+```
 
 ---
 
